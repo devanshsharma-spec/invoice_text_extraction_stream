@@ -1,0 +1,36 @@
+# Local environment and secrets
+.env
+audiomanageinstalledapp_service_account.json
+invoicecompliance-2f6986f6c2b9.json
+moonlit-watch-489707-k2-057f6c37d0d9.json
+zippy-brand-489309-t9-924aa7d3e66c.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Runtime files
+*.log
+*.pid
+
+# Generated audits and outputs
+stream_rule_audits/
+check/
+Extracted_per_example/
+Generated/
+Generated_invoices_PO_number/
+Generated_with_guidelines/
+Output_with_PO/
+invoice_parsed_with_confidence.json
+
+# Example, demo, and local-only assets not needed to run the API
+Example Invoices (Limited Share)/
+Example_Invoices/
+Guideline_doc/
+Ledes invoices/
+People_invoices/
+Test_INVOICES/
+inp/
+
+# Local scratch files
+invoice

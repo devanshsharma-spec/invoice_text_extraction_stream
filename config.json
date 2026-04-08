@@ -1,0 +1,6 @@
+{
+  "input_folder": "inp",
+  "output_folder": "check",
+  "supported_formats": ["pdf", "png", "jpg", "jpeg"],
+  "ledes_formats": ["pdf", "ledes"]
+}

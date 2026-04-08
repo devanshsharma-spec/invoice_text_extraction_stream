@@ -1,0 +1,9 @@
+pymupdf
+google-cloud-vision
+pillow
+openai
+python-dotenv
+google-cloud-documentai
+google-cloud-storage
+google-api-python-client
+google-auth
