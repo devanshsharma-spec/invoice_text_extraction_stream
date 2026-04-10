@@ -146,6 +146,157 @@ def _create_stream_audit_path(prefix: str = "stream_audit") -> str:
     return os.path.join(STREAM_AUDIT_DIR, f"{prefix}_{timestamp}.jsonl")
 
 
+def _clean_str(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _format_period_label(invoice_data: dict) -> Optional[str]:
+    def _format_single_date(raw_date: Optional[str]) -> Optional[str]:
+        if not raw_date:
+            return None
+        try:
+            from datetime import datetime
+
+            parsed = datetime.strptime(raw_date, "%Y-%m-%d")
+            return parsed.strftime("%b %d, %Y").replace(" 0", " ")
+        except ValueError:
+            return raw_date
+
+    invoice_label = _format_single_date(_clean_str(invoice_data.get("invoice_date")))
+    due_label = _format_single_date(_clean_str(invoice_data.get("due_date")))
+    if invoice_label and due_label:
+        return f"{invoice_label} – {due_label}"
+    if invoice_label:
+        return invoice_label
+    return due_label
+
+
+def _format_currency_amount(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+
+    try:
+        return f"${float(value):,.2f}"
+    except (TypeError, ValueError):
+        return _clean_str(value)
+
+
+def _summarize_timekeepers(line_items: List[dict]) -> Tuple[int, List[str]]:
+    seen: List[str] = []
+    for line_item in line_items or []:
+        candidate = _clean_str(line_item.get("person")) or _clean_str(line_item.get("abbreviation"))
+        if candidate and candidate not in seen:
+            seen.append(candidate)
+    return len(seen), seen
+
+
+def _extract_matter_display(invoice_data: dict, raw_text: str = "") -> Optional[str]:
+    project = invoice_data.get("project") or {}
+    for candidate in (project.get("name"), project.get("description")):
+        cleaned = _clean_str(candidate)
+        if cleaned:
+            return cleaned
+
+    lines = [line.strip() for line in (raw_text or "").splitlines()]
+    stop_tokens = {"ADDRESS", "CLIENT", "BILLING", "SYSTEM", "ATTN.", "ATTN", "REF.", "REF"}
+    for index, line in enumerate(lines):
+        if line.upper() != "MATTER":
+            continue
+        collected: List[str] = []
+        for candidate in lines[index + 1 : index + 5]:
+            if not candidate:
+                continue
+            if candidate.upper() in stop_tokens:
+                break
+            collected.append(candidate)
+        matter_name = _clean_str(" ".join(collected))
+        if matter_name and matter_name.upper() not in stop_tokens and any(ch.isalpha() for ch in matter_name):
+            return matter_name
+
+    return _clean_str(project.get("number"))
+
+
+def _derive_invoice_amount(invoice_data: dict) -> Any:
+    amounts = invoice_data.get("amounts") or {}
+    if amounts.get("total") is not None:
+        return amounts.get("total")
+
+    subtotal = amounts.get("subtotal")
+    if subtotal is not None:
+        return subtotal
+
+    timekeeper_amounts: List[float] = []
+    for line_item in invoice_data.get("line_items", []) or []:
+        amount = line_item.get("amount")
+        timekeeper = _clean_str(line_item.get("person")) or _clean_str(line_item.get("abbreviation"))
+        if amount is None or not timekeeper:
+            continue
+        try:
+            timekeeper_amounts.append(float(amount))
+        except (TypeError, ValueError):
+            continue
+
+    if timekeeper_amounts:
+        return round(sum(timekeeper_amounts), 2)
+
+    return None
+
+
+def _derive_invoice_status(invoice_data: dict, matter_value: Optional[str], amount_value: Any, timekeeper_count: int) -> str:
+    has_core_fields = all(
+        [
+            _clean_str(invoice_data.get("invoice_id")),
+            _clean_str((invoice_data.get("supplier") or {}).get("name")),
+            matter_value,
+            amount_value is not None,
+        ]
+    )
+    if has_core_fields and timekeeper_count > 0:
+        return "Processed"
+    if has_core_fields:
+        return "Processed"
+    return "Needs Review"
+
+
+def _build_invoice_table_row(
+    invoice_data: dict,
+    *,
+    filename: str,
+    file_index: Optional[int],
+    page_number: int,
+    invoice_index_on_page: int,
+    raw_text: str = "",
+) -> dict:
+    supplier = invoice_data.get("supplier") or {}
+    line_items = invoice_data.get("line_items", []) or []
+    timekeeper_count, timekeepers = _summarize_timekeepers(line_items)
+    confidence_value = round(float(invoice_data.get("extraction_confidence", 0) or 0) * 100, 2)
+    matter_value = _extract_matter_display(invoice_data, raw_text)
+    amount_value = _derive_invoice_amount(invoice_data)
+
+    return {
+        "entry_type": "invoice_table_row",
+        "filename": filename,
+        "file_index": file_index,
+        "page_number": page_number,
+        "invoice_index_on_page": invoice_index_on_page,
+        "invoice_number": _clean_str(invoice_data.get("invoice_id")),
+        "vendor": _clean_str(supplier.get("name")),
+        "matter": matter_value,
+        "period": _format_period_label(invoice_data),
+        "amount": _format_currency_amount(amount_value),
+        "timekeepers": timekeeper_count,
+        "timekeeper_names": timekeepers,
+        "confidence": confidence_value,
+        "confidence_label": f"{confidence_value:.2f}%",
+        "status": _derive_invoice_status(invoice_data, matter_value, amount_value, timekeeper_count),
+        "actions": ["View"],
+    }
+
+
 def _load_rule_index() -> dict:
     rules_path = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "guideline_rules", "rules_output.json")
@@ -169,14 +320,29 @@ def _append_stream_rule_audit(
     page_number: int,
     invoice_index_on_page: int,
     invoice_data: dict,
+    raw_text: str = "",
 ) -> None:
     if not audit_path or not validation_report:
         return
 
     summary = validation_report.get("summary", {})
     records = validation_report.get("records", [])
+    line_items = invoice_data.get("line_items", []) or []
+    supplier = invoice_data.get("supplier") or {}
+    invoice_table_row = _build_invoice_table_row(
+        invoice_data,
+        filename=filename,
+        file_index=file_index,
+        page_number=page_number,
+        invoice_index_on_page=invoice_index_on_page,
+        raw_text=raw_text,
+    )
+    confidence_value = invoice_table_row.get("confidence")
+    matter_value = invoice_table_row.get("matter")
+    status_value = invoice_table_row.get("status")
 
     with open(audit_path, "a", encoding="utf-8") as audit_file:
+        audit_file.write(json.dumps(invoice_table_row, ensure_ascii=False) + "\n")
         audit_file.write(
             json.dumps(
                 {
@@ -193,8 +359,37 @@ def _append_stream_rule_audit(
             + "\n"
         )
 
-        for line_index, line_item in enumerate(invoice_data.get("line_items", []), start=1):
+        for line_index, line_item in enumerate(line_items, start=1):
             facts = line_item.get("facts", {}) or {}
+            hours = line_item.get("hours") if line_item.get("hours") is not None else line_item.get("quantity")
+            rate = line_item.get("rate") if line_item.get("rate") is not None else line_item.get("unit_price")
+            amount = line_item.get("amount")
+
+            audit_file.write(
+                json.dumps(
+                    {
+                        "entry_type": "timekeeper_table_row",
+                        "filename": filename,
+                        "file_index": file_index,
+                        "page_number": page_number,
+                        "invoice_index_on_page": invoice_index_on_page,
+                        "invoice_number": _clean_str(invoice_data.get("invoice_id")),
+                        "vendor": _clean_str(supplier.get("name")),
+                        "matter": matter_value,
+                        "period": _format_period_label(invoice_data),
+                        "timekeeper": _clean_str(line_item.get("person")) or _clean_str(line_item.get("abbreviation")),
+                        "role": _clean_str(facts.get("FACT_TIMEKEEPER_ROLE")),
+                        "hours": hours,
+                        "rate": rate,
+                        "amount": amount,
+                        "amount_label": _format_currency_amount(amount),
+                        "confidence": confidence_value,
+                        "status": status_value,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
             audit_file.write(
                 json.dumps(
                     {
@@ -207,9 +402,9 @@ def _append_stream_rule_audit(
                         "line_item_index": line_index,
                         "timekeeper": line_item.get("person") or line_item.get("description"),
                         "role": facts.get("FACT_TIMEKEEPER_ROLE"),
-                        "hours": line_item.get("hours") if line_item.get("hours") is not None else line_item.get("quantity"),
-                        "rate": line_item.get("rate") if line_item.get("rate") is not None else line_item.get("unit_price"),
-                        "amount": line_item.get("amount"),
+                        "hours": hours,
+                        "rate": rate,
+                        "amount": amount,
                     },
                     ensure_ascii=False,
                 )
@@ -625,6 +820,28 @@ def _stream_document_invoice_results(
                 final_data = structure_with_openai(structured_data)
                 output_ext = ".pdf" if ext == "pdf" else ".png"
                 segmented_filename = f"{filename_root}_page_{page_number}_invoice_{invoice_index}{output_ext}"
+                public_url = _upload_to_gcs_and_get_url(invoice_path, segmented_filename)
+                invoice_table_row = _build_invoice_table_row(
+                    final_data,
+                    filename=original_filename,
+                    file_index=file_index,
+                    page_number=page_number,
+                    invoice_index_on_page=invoice_index,
+                    raw_text=structured_data.get("raw_text", ""),
+                )
+
+                yield json.dumps(
+                    {
+                        "type": "invoice",
+                        "filename": original_filename,
+                        "page_number": page_number,
+                        "invoice_index_on_page": invoice_index,
+                        "invoice_url": public_url,
+                        "invoice_table_row": invoice_table_row,
+                        **final_data,
+                    }
+                ) + "\n"
+
                 validation_report = {"summary": {"rules_loaded": 0, "records_checked": 0, "matches": 0, "failures": 0, "no_match": 0}, "records": []}
                 try:
                     from api import _validate_invoice_against_rules
@@ -640,19 +857,8 @@ def _stream_document_invoice_results(
                     page_number=page_number,
                     invoice_index_on_page=invoice_index,
                     invoice_data=final_data,
+                    raw_text=structured_data.get("raw_text", ""),
                 )
-                public_url = _upload_to_gcs_and_get_url(invoice_path, segmented_filename)
-
-                yield json.dumps(
-                    {
-                        "type": "invoice",
-                        "filename": original_filename,
-                        "page_number": page_number,
-                        "invoice_index_on_page": invoice_index,
-                        "invoice_url": public_url,
-                        **final_data,
-                    }
-                ) + "\n"
             except Exception as exc:
                 yield json.dumps(
                     {
